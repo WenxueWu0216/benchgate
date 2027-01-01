@@ -34,8 +34,9 @@ echo
 WATCH=$!
 
 compare() {  # base head slowdown_pct -> verdict JSON
-  local id
-  id=$(curl -sf -XPOST localhost:18080/compare -d "{\"base\":\"$1\",\"head\":\"$2\",\"workloads\":[\"matrix\",\"planner\"],\"repetitions\":8,\"iterations\":150,\"slowdown_mode\":\"uniform\",\"slowdown_pct\":$3}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+  local id mode=uniform
+  [[ "$3" == 0 ]] && mode=none  # the workload rejects a 0% slowdown
+  id=$(curl -sf -XPOST localhost:18080/compare -d "{\"base\":\"$1\",\"head\":\"$2\",\"workloads\":[\"matrix\",\"planner\"],\"repetitions\":8,\"iterations\":150,\"slowdown_mode\":\"$mode\",\"slowdown_pct\":$3}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
   for _ in $(seq 120); do
     out=$(curl -sf "localhost:18080/compare/$id")
     status=$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
