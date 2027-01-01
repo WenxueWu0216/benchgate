@@ -19,7 +19,8 @@ kubectl -n benchgate rollout status deploy/benchgate-orchestrator --timeout=180s
 
 kubectl -n benchgate port-forward svc/benchgate 18080:80 >/tmp/pf.log 2>&1 &
 PF=$!
-trap 'kill $PF 2>/dev/null || true' EXIT
+WATCH=
+trap 'kill $PF $WATCH 2>/dev/null || true' EXIT
 for _ in $(seq 30); do curl -sf localhost:18080/healthz && break; sleep 1; done
 echo
 
@@ -33,8 +34,9 @@ echo
 WATCH=$!
 
 compare() {  # base head slowdown_pct -> verdict JSON
-  local id
-  id=$(curl -sf -XPOST localhost:18080/compare -d "{\"base\":\"$1\",\"head\":\"$2\",\"workloads\":[\"matrix\",\"planner\"],\"repetitions\":8,\"iterations\":150,\"slowdown_mode\":\"uniform\",\"slowdown_pct\":$3}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+  local id mode=uniform
+  [[ "$3" == 0 ]] && mode=none  # the workload rejects a 0% slowdown
+  id=$(curl -sf -XPOST localhost:18080/compare -d "{\"base\":\"$1\",\"head\":\"$2\",\"workloads\":[\"matrix\",\"planner\"],\"repetitions\":8,\"iterations\":150,\"slowdown_mode\":\"$mode\",\"slowdown_pct\":$3}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
   for _ in $(seq 120); do
     out=$(curl -sf "localhost:18080/compare/$id")
     status=$(echo "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
@@ -45,9 +47,12 @@ compare() {  # base head slowdown_pct -> verdict JSON
 }
 
 # Two comparisons in parallel -> 4 jobs competing for 2 bench nodes.
-compare base head-slow 30 > /tmp/slow.json &
-compare base head-same 0 > /tmp/same.json &
-wait %1 %2 2>/dev/null || wait
+# Wait on PIDs: job numbers %1/%2 are the port-forward and the watcher, which
+# never exit.
+compare base head-slow 30 > /tmp/slow.json & SLOW=$!
+compare base head-same 0 > /tmp/same.json & SAME=$!
+wait "$SLOW"
+wait "$SAME"
 kill $WATCH
 
 python3 - <<'PY'

@@ -95,6 +95,20 @@ def test_exhausted_retries_and_timeouts():
     assert store.query("SELECT state, attempts FROM jobs WHERE id = ?", [j.id]) == [("timed_out", 3)]
 
 
+def test_wait_returns_only_after_final_row_is_stored():
+    class SlowStore(DuckDBStore):
+        def write_job(self, job):
+            if job.state == JobState.SUCCEEDED:
+                time.sleep(0.3)
+            super().write_job(job)
+    store = SlowStore()
+    o = Orchestrator(FakeExecutor(["n0"]), SqliteLeaseStore(), store, poll_s=0.01).start()
+    j = o.submit(JobSpec(commit="x", workload="matrix"))
+    assert o.wait([j.id], timeout=10)
+    assert store.query("SELECT state FROM jobs WHERE id = ?", [j.id]) == [("succeeded",)]
+    o.stop()
+
+
 def test_lost_lease_invalidates_attempt():
     class StealingLeases(SqliteLeaseStore):
         def renew(self, node, holder, ttl_s):

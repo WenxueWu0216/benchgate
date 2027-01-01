@@ -43,6 +43,7 @@ class Orchestrator:
         self._not_before: dict[str, float] = {}
         self._failed_nodes: dict[str, set[str]] = {}
         self._busy: set[str] = set()
+        self._settled: set[str] = set()  # terminal *and* persisted
         self._cv = threading.Condition()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -60,9 +61,11 @@ class Orchestrator:
         return self.jobs.get(job_id)
 
     def wait(self, job_ids: list[str], timeout: float | None = None) -> bool:
+        """Block until every job is terminal and its final row has been handed
+        to the store, so callers can query the store right after."""
         end = None if timeout is None else time.time() + timeout
         with self._cv:
-            while not all(self.jobs[j].state in _TERMINAL for j in job_ids):
+            while not all(self.jobs[j].id in self._settled for j in job_ids):
                 rem = None if end is None else end - time.time()
                 if rem is not None and rem <= 0:
                     return False
@@ -182,8 +185,13 @@ class Orchestrator:
                                  else JobState.FAILED)
                     job.finished_at = self.clock()
                     log.error("job %s gave up after %d attempts: %s", job.id, job.attempts, err)
-            self._cv.notify_all()
+            settled = job.state in _TERMINAL
+            self._cv.notify_all()  # the node is free; don't hold it for storage
         self._persist(job)
+        if settled:
+            with self._cv:
+                self._settled.add(job.id)
+                self._cv.notify_all()
 
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.TIMED_OUT}
