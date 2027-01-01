@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+from typing import Callable
 
 import duckdb
 
@@ -40,6 +41,25 @@ class DuckDBStore(ResultStore):
             self.con.execute("CREATE INDEX IF NOT EXISTS runs_cw ON runs(commit, workload)")
 
     def _insert(self, table: str, rows: list[dict]) -> None:
+        with self._lock:
+            self._insert_locked(table, rows)
+
+    def _replace(self, table: str, key: dict, make_row: Callable[[], dict]) -> None:
+        """Swap the row matching `key` atomically: readers see the old or the new
+        row, never neither. make_row runs under the lock, so concurrent writers
+        of one live object cannot overwrite newer state with an older snapshot."""
+        where = " AND ".join(f'"{c}" = ?' for c in key)
+        with self._lock:
+            self.con.execute("BEGIN")
+            try:
+                self.con.execute(f"DELETE FROM {table} WHERE {where}", list(key.values()))
+                self._insert_locked(table, [make_row()])
+                self.con.execute("COMMIT")
+            except Exception:
+                self.con.execute("ROLLBACK")
+                raise
+
+    def _insert_locked(self, table: str, rows: list[dict]) -> None:
         if not rows:
             return
         cols = [c for c, _ in TABLES[table]]
@@ -47,16 +67,13 @@ class DuckDBStore(ResultStore):
         vals = [[_ts(r.get(c)) if types[c] == "TIMESTAMP" else r.get(c) for c in cols]
                 for r in rows]
         q = f"INSERT INTO {table} ({', '.join(chr(34) + c + chr(34) for c in cols)}) VALUES ({', '.join('?' * len(cols))})"
-        with self._lock:
-            self.con.executemany(q, vals)
+        self.con.executemany(q, vals)
 
     def write_runs(self, runs: list[RunRecord]) -> None:
         self._insert("runs", [run_row(r) for r in runs])
 
     def write_job(self, job: Job) -> None:
-        with self._lock:
-            self.con.execute("DELETE FROM jobs WHERE id = ?", [job.id])
-        self._insert("jobs", [job_row(job)])
+        self._replace("jobs", {"id": job.id}, lambda: job_row(job))
 
     def get_runs(self, commit: str, workload: str | None = None) -> list[RunRecord]:
         q = "SELECT * FROM runs WHERE commit = ?"
@@ -72,10 +89,8 @@ class DuckDBStore(ResultStore):
         return [row_to_run(r) for r in rows]
 
     def record_commit(self, sha, parent, seq, branch="main", committed_at=None) -> None:
-        with self._lock:
-            self.con.execute("DELETE FROM commits WHERE sha = ? AND branch = ?", [sha, branch])
-        self._insert("commits", [{"sha": sha, "parent": parent, "seq": seq, "branch": branch,
-                                  "committed_at": committed_at}])
+        row = {"sha": sha, "parent": parent, "seq": seq, "branch": branch, "committed_at": committed_at}
+        self._replace("commits", {"sha": sha, "branch": branch}, lambda: row)
 
     def history(self, workload, metric="p50_ns", branch="main", limit=500):
         if metric not in _METRICS:
